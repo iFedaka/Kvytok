@@ -40,3 +40,26 @@ jobs:
 
       - name: Architecture diagrams are up to date
         run: pwsh ./scripts/sync-architecture.ps1 -Check
+
+      # The committed Bicep is what gets deployed and what reviews read, so it must be what the AppHost
+      # generates. Regenerates in place and fails on any difference, including files it would add.
+      # Pinned to the version the committed output was generated with, so a new azd release cannot
+      # change the output, and fail this check, without a change here
+      - uses: Azure/setup-azd@v2
+        with:
+          version: 1.40.2
+
+      - name: Generated infrastructure is up to date
+        env:
+          AZURE_DEV_COLLECT_TELEMETRY: "no"
+        run: |
+          azd infra gen --force --no-prompt
+          paths="infra src/Kvytok.AppHost/infra"
+          # git diff compares normalised content; ls-files catches files generation would add
+          drift="$(git diff --name-only -- $paths; git ls-files --others --exclude-standard -- $paths)"
+          if [ -n "$drift" ]; then
+            echo "$drift"
+            git diff -- $paths
+            echo "::error::infra/ is out of date with the AppHost. Run 'azd infra gen --force' and commit the result."
+            exit 1
+          fi
