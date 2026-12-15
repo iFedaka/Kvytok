@@ -77,6 +77,10 @@ resource migrator 'Microsoft.App/jobs@2025-07-01' = {
               value: insights_outputs_appinsightsconnectionstring
             }
             {
+              name: 'Database__NarrowingRequired'
+              value: 'true'
+            }
+            {
               name: 'Database__ReadWriteUsers__0'
               value: api_identity_outputs_principalname
             }

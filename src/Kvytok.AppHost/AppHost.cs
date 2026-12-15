@@ -1,3 +1,5 @@
+using Azure.Provisioning.ServiceBus;
+
 var builder = DistributedApplication.CreateBuilder(args);
 
 var environment = builder.AddAzureContainerAppEnvironment("aspire-env")
@@ -21,7 +23,10 @@ var sql = builder
     .RunAsContainer();
 var db  = sql.AddDatabase("kvytok");
 
-// Applies EF Core migrations and exits; in Azure it is a manually triggered Container Apps job
+// Applies EF Core migrations and exits. Locally Aspire runs it first, because of WaitForCompletion
+// below. In Azure it is a Container Apps job that nothing waits for: the apps start when deployed,
+// and what orders the migration is the azd postdeploy hook (scripts/run-migrations), which starts
+// the job and fails the deploy if it fails. See docs/deploy.md, "Database roles".
 var migrator = builder
     .AddProject<Projects.Kvytok_MigrationService>("migrator")
     .WithReference(db)
@@ -40,7 +45,10 @@ var api = builder
     .AddProject<Projects.Kvytok_Api>("api")
     .WithReference(db)
     .WithReference(reservationsQueue)
+    // Aspire grants Data Owner by default. The Api only publishes, and publishing is Send.
+    .WithRoleAssignments(serviceBus, ServiceBusBuiltInRole.AzureServiceBusDataSender)
     .SendsTelemetryTo(insights)
+    // Orders startup locally only; in Azure the postdeploy hook runs the migrator, after the apps are up
     .WaitForCompletion(migrator)
     // This is the demo environment: nobody watches a screen for ten minutes.
     // The Api's own default is the ten minutes the README describes.
@@ -59,7 +67,12 @@ var worker = builder
     .AddProject<Projects.Kvytok_Worker>("worker")
     .WithReference(db)
     .WithReference(reservationsQueue)
+    // Receive for the processor and the queue-length scale rule, Send for the delayed copies it
+    // schedules back onto the queue. Nothing here manages the namespace, so no Data Owner.
+    .WithRoleAssignments(serviceBus,
+        ServiceBusBuiltInRole.AzureServiceBusDataReceiver, ServiceBusBuiltInRole.AzureServiceBusDataSender)
     .SendsTelemetryTo(insights)
+    // Orders startup locally only; see the note on the Api
     .WaitForCompletion(migrator)
     .PublishAsAzureContainerApp((infra, app) =>
     {

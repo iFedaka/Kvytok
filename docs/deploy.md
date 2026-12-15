@@ -126,8 +126,29 @@ from the identities' Bicep outputs; a name with no user behind it fails the job,
 the deploy.
 
 The cost is a window: from the moment Aspire's role script grants `db_owner` until the
-migrator finishes in the postdeploy hook, the API and worker are owners. That is one
-migration run long, and accepted rather than engineered away.
+migrator finishes in the postdeploy hook, the API and worker are owners. In Azure nothing
+orders the migrator before the apps (`WaitForCompletion` does that locally only); the
+postdeploy hook is what runs it. The window is accepted deliberately, and the deploy fails
+closed if the end state is wrong: after narrowing, the migrator reads
+`sys.database_role_members` back and throws if either user is still in `db_owner`, which
+fails the job, the hook and `azd deploy`. The database is the witness, not the migrator's
+own statements. The AppHost also sets `Database__NarrowingRequired` on the job in Azure, and the migrator
+refuses to run if it is set and no users arrived, because an empty list narrows nobody and
+finds nobody to complain about. Locally it is unset and an empty list is fine. The predicate is tested against SQL Server in a container
+(`ReadWriteRolesTests`), with plain users standing in for the Entra ones; the Entra part is
+only proved by a real deploy.
+
+Two cases stay open, on purpose:
+
+- **The migrator fails.** The deploy fails, but the API and worker keep running as
+  `db_owner` until the hook is rerun (`./scripts/run-migrations.ps1`).
+- **The hook is bypassed**, for example `azd provision` or a portal redeploy, which re-runs
+  Aspire's `db_owner` grant with no hook after it. Rerun the hook.
+
+The apps do not check their own membership at startup and refuse to boot. That would turn a
+permission drift they cannot fix into an outage, for a condition caused by bypassing the
+deployment path. A consumer that fails closed on a grant it does not own trades a
+recoverable misconfiguration for an unrecoverable one.
 
 ## Verifying a deploy
 
@@ -163,8 +184,9 @@ Expected: one `azure-servicebus` rule on `reservations` with `identity` set to t
 worker's user-assigned identity, and `pollingInterval: 10`. Without the rule the
 worker sits at zero replicas forever and no reservation is ever confirmed or expired.
 
-**Database roles.** Only Aspire's SQL admin identity can sign in to the database, so
-the migrator logs the role membership it leaves behind:
+**Database roles.** The migrator fails the deploy if the API or worker is still `db_owner`,
+so a green `azd deploy` already means they are not. Only Aspire's SQL admin identity can sign
+in to the database, so to see the full membership the migrator logs it:
 
 ```powershell
 $ws = az monitor log-analytics workspace list -g rg-kvytok-dev --query "[0].customerId" -o tsv

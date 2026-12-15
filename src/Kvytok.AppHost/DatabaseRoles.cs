@@ -17,6 +17,10 @@ internal static class DatabaseRoles
                 return;
             }
 
+            // Without this the migrator cannot tell "no users to narrow" (local) from "the names never
+            // arrived" (Azure), and would report success for both
+            context.EnvironmentVariables["Database__NarrowingRequired"] = "true";
+
             for (var i = 0; i < apps.Length; i++)
             {
                 // Aspire also calls this while discovering dependencies, before it has given the apps
