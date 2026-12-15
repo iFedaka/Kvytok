@@ -40,6 +40,25 @@ decision and what is out of scope. The design itself is in [How it works](../REA
   to ask for. The data is test data, and the endpoint can only report a payment; the
   worker decides what it means. A real provider would sign its calls and the endpoint
   would verify the signature.
+- **Payment is accept, hand back a status resource, let the client poll; push is an
+  optimisation on top.** `POST /reservations/{id}/payments` answers `202 Accepted` once the
+  message is on the queue, and nothing else has happened: the reservation is still `Held`
+  (a test pins it). The `202` carries a `Location` of `/reservations/{id}` (a test pins that
+  too) and no body. The `Location` is relative on purpose: RFC 9110 allows a relative
+  reference, and an absolute URL is built from the host and scheme the app sees behind the
+  proxy, which is right only while forwarded headers are honoured. Here they are, but by an
+  `ASPNETCORE_FORWARDEDHEADERS_ENABLED` that Aspire generates into the Bicep, not by anything
+  in the code, so an absolute `Location` would rest on a setting nobody wrote. A relative one
+  depends on none of it. It has no `Retry-After` yet, so a client is
+  not told when to look again.
+  `GET /reservations/{id}` is the status resource: `Held`, `Confirmed`, `Cancelled` or
+  `Expired`, read fresh every time because the worker changes it behind the Api's back (it is
+  the one read [the cache](#caching-the-event-list) refuses for that reason). A client polls it
+  until the status leaves `Held`. Push (a webhook back, SSE, SignalR) would only save polls and
+  could never replace them: a missed push has to be recoverable by asking, and asking is the
+  poll. So the loop is correct before any header makes it pleasant, and `Retry-After` is
+  pacing for it, not part of it. Not built: the push, and any poll interval beyond the
+  client's own.
 - **The seat grid only books.** `POST /events` is as open as the webhook, and the
   [seat grid](observability.md#two-windows-one-seat) could have offered it as a button. It does not: each click
   would write an event and its seats into a free-offer database that pauses for the rest of the
@@ -54,6 +73,17 @@ decision and what is out of scope. The design itself is in [How it works](../REA
   The payment webhook writes nothing, so it has no transaction to share: it sends straight to
   the queue and answers `503` if it cannot, and the provider, which retries a webhook that did
   not succeed, is what makes the payment durable. [ADR 0001](adr/0001-outbox-relay-in-the-api.md)
+- **The outbox relay is a singleton that opens an async service scope per batch.** The
+  `DbContext` lifetime is the batch rather than the process. The refused alternative is
+  `IDbContextFactory<KvytokDbContext>`, which would give the same short lifetime without a
+  scope. Nothing registers one: `AddSqlServerDbContext` provides only the context, so a
+  factory means a second registration that repeats the options and the required interceptors
+  and sits outside the Aspire integration's configuration. The Api already opens a scope for
+  a unit of work in [the event list's cache](#caching-the-event-list) and the worker does the
+  same per message, so the relay does what they do. The relay stays a singleton because the
+  hosted service and the integration tests must reach the same instance: the tests call
+  `DrainAsync` on it directly. The cost is a scope for every batch, and one claim query
+  every ten seconds even when nothing is owed.
 - **The worker's message key is checked under a lock, not by racing to insert it.** A second
   copy of a message waits for the first and finds its record; racing to insert is also correct
   but logs every harmless duplicate as an error. The cost is a measured ceiling of about 45
@@ -65,6 +95,32 @@ decision and what is out of scope. The design itself is in [How it works](../REA
 - **Container Apps rather than App Service or AKS.** It runs the Api and a
   queue-driven Worker side by side with scale-to-zero, without running a cluster.
   [ADR 0003](adr/0003-container-apps-not-app-service-or-aks.md)
+- **Managed identity is the auth answer, not secrets, and each identity is narrowed to what
+  it does.** SQL, Service Bus and Application Insights are reached with Entra ID tokens, so
+  there is no credential to store, rotate or leak. Aspire's default grants are broader than
+  either app needs: Service Bus Data Owner and SQL `db_owner`. Both are narrowed.
+  [Not in scope](#not-in-scope)
+  - *Service Bus:* the Api has Data Sender, because it only publishes. The Worker has Data
+    Receiver (the processor and the queue-length scale rule) and Data Sender (the delayed
+    copies it schedules back onto the queue). Neither manages the namespace, so neither has
+    Data Owner. This is set in the AppHost with `WithRoleAssignments`, which replaces the
+    default, so it survives `azd infra gen`. Unlike the SQL narrowing there is no read-back:
+    the roles are only what the Bicep says, so a portal change would not be caught.
+  - *SQL:* the migrator moves the Api's and Worker's users to `db_datareader` and
+    `db_datawriter` after each migration and reads the membership back, failing the deploy
+    if either is still `db_owner`. The cost is a window between Aspire's grant and the
+    migrator finishing, accepted and described in [Deploy](deploy.md#database-roles).
+- **Migrations run as a manual Container Apps job, started by the azd postdeploy hook after
+  the apps are up; a change the new code depends on is deployed migrator-first by hand.** A
+  plain `azd deploy` leaves new code against the old schema until the job finishes, and a
+  failed job fails the deploy with the apps still running. For a migration the new code needs
+  (the `OutboxClaim`, `ProcessedMessages` and `OutboxTraceParent` commits), `azd deploy
+  migrator` goes first and `azd deploy` second, written in each commit message and in
+  [Deploy](deploy.md#deliberately-not-done-yet). A predeploy hook would invert the window to
+  old code on the new schema, which additive migrations survive, and is the usual order. It is
+  not done: nothing enforces the two steps, and automating them is a script that deploys the
+  migrator alone before the rest. Breaking changes (a rename, a drop, a required column) still
+  need expand then contract across two deploys.
 
 
 ## Caching the event list
