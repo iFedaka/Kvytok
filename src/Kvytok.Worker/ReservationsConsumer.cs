@@ -14,7 +14,8 @@ public sealed class ReservationsConsumer(
     IServiceScopeFactory scopes,
     IOptions<RetryOptions> retry,
     TimeProvider clock,
-    ILogger<ReservationsConsumer> logger) : BackgroundService
+    ILogger<ReservationsConsumer> logger,
+    IOptions<FaultInjectionOptions>? faultInjection = null) : BackgroundService
 {
     /// <summary>
     /// On a retry copy: how many tries came before it. Counted across copies, since each copy is a new
@@ -27,6 +28,13 @@ public sealed class ReservationsConsumer(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (faultInjection?.Value.Enabled == true)
+        {
+            logger.LogWarning(
+                "Fault injection is on: the ack of each message is dropped until its delivery {Delivery}",
+                faultInjection.Value.SkipAckUpToDelivery);
+        }
+
         processor.ProcessMessageAsync += ProcessMessageAsync;
         processor.ProcessErrorAsync += ProcessErrorAsync;
         await processor.StartProcessingAsync(stoppingToken);
@@ -47,11 +55,13 @@ public sealed class ReservationsConsumer(
     internal async Task ProcessMessageAsync(ProcessMessageEventArgs args)
     {
         var message = args.Message;
+        var handled = false;
         try
         {
             await using var scope = scopes.CreateAsyncScope();
             var handler = scope.ServiceProvider.GetRequiredService<ReservationMessageHandler>();
             await handler.HandleAsync(message, args.CancellationToken);
+            handled = true;
         }
         catch (UnprocessableMessageException ex)
         {
@@ -63,6 +73,14 @@ public sealed class ReservationsConsumer(
         catch (Exception ex) when (!args.CancellationToken.IsCancellationRequested)
         {
             await RetryOrDeadLetterAsync(args, ex);
+        }
+
+        // Outside the try, so the retry path above does not take it for a failure of the message
+        if (handled && faultInjection?.Value is { Enabled: true } fault && message.DeliveryCount <= fault.SkipAckUpToDelivery)
+        {
+            logger.LogWarning("Fault injection: message {MessageId} handled on delivery {DeliveryCount}; not acknowledged",
+                message.MessageId, message.DeliveryCount);
+            throw new SimulatedLostAckException(message.MessageId, message.DeliveryCount);
         }
     }
 

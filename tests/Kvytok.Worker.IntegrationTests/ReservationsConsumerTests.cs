@@ -4,6 +4,7 @@ using Kvytok.Contracts;
 using Kvytok.Domain;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -133,6 +134,49 @@ public sealed class ReservationsConsumerTests(DatabaseFixture database)
         Assert.Equal((ReservationStatus.Confirmed, SeatStatus.Booked), await database.StatusOfAsync(reservation));
     }
 
+    [Fact]
+    public async Task A_Handled_Message_Whose_Ack_Is_Dropped_Comes_Back_And_Is_Skipped_Until_It_Is_Completed()
+    {
+        var reservation = await database.SeedHeldAsync();
+        var payment = Json(new PaymentReceived(reservation.Id, "pay_lost_ack"));
+        var messageId = Guid.NewGuid().ToString();
+        var log = new CapturedLog();
+        var consumer = ConsumerFor(new FakeSender(_calls), new FaultInjectionOptions { SkipAckUpToDelivery = 2 }, log);
+
+        // Deliveries 1 and 2: the step commits on the first, and neither is acknowledged
+        for (var delivery = 1; delivery <= 2; delivery++)
+        {
+            await Assert.ThrowsAsync<SimulatedLostAckException>(() => consumer.ProcessMessageAsync(
+                Args(Message(nameof(PaymentReceived), payment, 0, delivery, messageId), new FakeReceiver(_calls))));
+        }
+
+        Assert.Equal((ReservationStatus.Confirmed, SeatStatus.Booked), await database.StatusOfAsync(reservation));
+
+        // Delivery 3 is past the limit: handled (as a repeat) and left for the processor to complete
+        await consumer.ProcessMessageAsync(
+            Args(Message(nameof(PaymentReceived), payment, 0, 3, messageId), new FakeReceiver(_calls)));
+
+        Assert.Empty(_calls);
+        Assert.Equal((ReservationStatus.Confirmed, SeatStatus.Booked), await database.StatusOfAsync(reservation));
+        Assert.Equal(1, log.Count("confirmed by payment"));
+        Assert.Equal(2, log.Count("was delivered again; skipped"));
+        await using var db = database.CreateDb();
+        Assert.Equal(1, await db.ProcessedMessages.CountAsync(m => m.MessageId == messageId, Ct));
+    }
+
+    [Fact]
+    public async Task A_Failed_Step_Is_Not_Taken_For_A_Dropped_Ack()
+    {
+        var message = await FailingPaymentAsync(priorAttempts: 0, deliveryCount: 1);
+        var queue = new FakeSender(_calls);
+
+        await ConsumerFor(queue, new FaultInjectionOptions { SkipAckUpToDelivery = 5 })
+            .ProcessMessageAsync(Args(message, new FakeReceiver(_calls)));
+
+        // the retry path ran as it does without fault injection
+        Assert.Equal(["send", "complete"], _calls);
+    }
+
     /// <summary>A payment for a reservation Held on a free seat, which the lifecycle refuses every time.</summary>
     private async Task<ServiceBusReceivedMessage> FailingPaymentAsync(int priorAttempts, int deliveryCount)
     {
@@ -147,10 +191,11 @@ public sealed class ReservationsConsumerTests(DatabaseFixture database)
             nameof(PaymentReceived), Json(new PaymentReceived(reservation.Id, "pay_poison")), priorAttempts, deliveryCount);
     }
 
-    private static ServiceBusReceivedMessage Message(string subject, string body, int priorAttempts, int deliveryCount) =>
+    private static ServiceBusReceivedMessage Message(
+        string subject, string body, int priorAttempts, int deliveryCount, string? messageId = null) =>
         ServiceBusModelFactory.ServiceBusReceivedMessage(
             BinaryData.FromString(body),
-            messageId: Guid.NewGuid().ToString(),
+            messageId: messageId ?? Guid.NewGuid().ToString(),
             subject: subject,
             properties: priorAttempts == 0
                 ? new Dictionary<string, object>()
@@ -163,10 +208,11 @@ public sealed class ReservationsConsumerTests(DatabaseFixture database)
         ServiceBusReceivedMessage message, ServiceBusReceiver receiver, CancellationToken? cancellationToken = null) =>
         new(message, receiver, cancellationToken ?? Ct);
 
-    private ReservationsConsumer ConsumerFor(ServiceBusSender queue)
+    private ReservationsConsumer ConsumerFor(
+        ServiceBusSender queue, FaultInjectionOptions? faultInjection = null, CapturedLog? log = null)
     {
         var services = new ServiceCollection()
-            .AddLogging()
+            .AddLogging(l => { if (log is not null) l.AddProvider(log); })
             .AddScoped(_ => database.CreateDb())
             .AddScoped<ReservationLifecycle>()
             .AddScoped<ReservationMessageHandler>()
@@ -178,7 +224,38 @@ public sealed class ReservationsConsumerTests(DatabaseFixture database)
             services.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(_retry),
             _clock,
-            NullLogger<ReservationsConsumer>.Instance);
+            NullLogger<ReservationsConsumer>.Instance,
+            faultInjection is null ? null : Options.Create(faultInjection));
+    }
+
+    /// <summary>Keeps what the handler logs, so a test can count the confirmations and the skipped repeats.</summary>
+    private sealed class CapturedLog : ILoggerProvider
+    {
+        private readonly List<string> _lines = [];
+
+        public int Count(string text)
+        {
+            lock (_lines) return _lines.Count(l => l.Contains(text, StringComparison.Ordinal));
+        }
+
+        public ILogger CreateLogger(string categoryName) => new Capture(_lines);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class Capture(List<string> lines) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                lock (lines) lines.Add(formatter(state, exception));
+            }
+        }
     }
 
     private sealed class FakeProcessor : ServiceBusProcessor;

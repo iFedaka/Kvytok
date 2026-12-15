@@ -30,6 +30,10 @@ builder.Services.AddOptions<RetryOptions>()
     .Validate(o => o.FirstDelay > TimeSpan.Zero && o.MaxDelay >= o.FirstDelay,
         "Retry:FirstDelay must be positive and no longer than Retry:MaxDelay.")
     .ValidateOnStart();
+builder.Services.AddOptions<FaultInjectionOptions>()
+    .BindConfiguration(FaultInjectionOptions.Section)
+    .Validate(o => o.SkipAckUpToDelivery >= 0, "FaultInjection:SkipAckUpToDelivery must not be negative.")
+    .ValidateOnStart();
 builder.Services.AddSingleton(TimeProvider.System);
 
 builder.Services.AddScoped<ReservationLifecycle>();
