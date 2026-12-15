@@ -1,0 +1,6 @@
+Lost-ack run 1215180321, 2026-12-15T18:03:21Z, 100 seats, ack dropped through delivery 3
+k6 exit status:                       0
+confirmed by payment (want 100):        100
+delivered again; skipped (want >= 500): 500
+revisions that confirmed (want 1):    1
+PASS

@@ -25,7 +25,8 @@ endpoint at the time.
 | p95 of a losing request, 200 contenders, Api scaled out | — | read-first 181–381 ms, lock-first 776–1395 ms; 35–69 ms uncontended |
 | p95 of a losing request, 200 contenders, one replica | — | read-first 1810 ms, lock-first 2120 ms |
 | Payment message delivered twice | one confirmation, repeat skipped | one confirmation, repeat skipped, both one after the other and at the same moment ([worker tests](../tests/Kvytok.Worker.IntegrationTests/ReservationLifecycleTests.cs)); also checked by hand with a local worker against the dev Service Bus namespace |
-| Worker killed mid-batch | no lost messages | TODO: not yet tested against a running worker |
+| Ack lost after the commit | step applied once, repeats skipped | 100 seats, ack dropped through delivery 3: 100 confirmations, one per seat, and 500 repeats skipped, the 500 that 150 payment messages delivered four times each leave; every seat `Booked` ([how it works](#lost-acknowledgements)) |
+| Worker process killed mid-batch | no lost messages | TODO: not yet tested; the lost-ack test does not cover a process dying inside a transaction |
 
 The four bursts of 200 (the fourth is the same run as the 200 row of the next table), in order: read-first, with lock-first in brackets. The Api runs
 at 0.5 vCPU per replica and scales on the platform's default HTTP rule, from zero to at most
@@ -84,6 +85,43 @@ What the numbers say:
   the database, which the [runbook](deploy.md) already names as the first thing to drop.
   Neither is applied or measured yet. The load test waits the cold start out before measuring.
 
+
+## Lost acknowledgements
+
+The worker commits a message's step and the message key in one transaction, and the broker is
+told only afterwards. If the worker dies in between, the message comes back, and the key
+must make the second run a no-op. [`lost-ack.sh`](../tests/load/lost-ack.sh) forces that
+window for every message instead of waiting to hit it:
+
+1. It sets `FaultInjection__SkipAckUpToDelivery=N` on the worker. While a message's delivery
+   count is at most N, the worker handles it, commits, then throws before the ack, and the
+   processor abandons it. Nothing deployed sets this; it defaults to off.
+2. [`lost-ack.js`](../tests/load/lost-ack.js) reserves and pays for one seat per virtual user,
+   every second payment sent twice under one reference.
+3. It turns the flag off and counts, in the worker's console log, `confirmed by payment`
+   (must equal the seats: once each) and `was delivered again; skipped` (must be at least
+   the redeliveries it forced). The Api alone cannot show this: confirming twice would leave
+   every seat `Booked` all the same.
+
+The worker is held at one replica and the run starts only once the revision the flag created is
+the only one running: a replica of the revision before it has no fault injection, and takes
+payments off the queue and applies them without a redelivery. The run fails if more than one
+revision logged a confirmation.
+
+What it does not cover: the process dying inside the transaction, or mid-commit, where the
+outcome is not known. The same step is checked in-process in
+[`ReservationsConsumerTests`](../tests/Kvytok.Worker.IntegrationTests/ReservationsConsumerTests.cs).
+The injected failure abandons the message at once rather than letting its lock run out, so
+it tests the redelivery, not the lock timing.
+
+```
+tests/load/lost-ack.sh                 # 100 seats, 3 dropped acks per message
+SEATS=50 SKIP=5 tests/load/lost-ack.sh
+```
+
+`SKIP` must stay below the queue's maximum delivery count (10 by default), or the messages
+are dead-lettered. The script holds the worker at one replica for the run, since the hold
+is 30 seconds and a worker scaled to zero would not be up in time, and puts it back after.
 
 ## Running it
 
